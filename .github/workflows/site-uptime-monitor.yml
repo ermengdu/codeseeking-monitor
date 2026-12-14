@@ -1,0 +1,163 @@
+name: Site Uptime & TLS Monitor
+
+on:
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Probe CodeSeeking endpoints & TLS certificates
+        env:
+          FEISHU_WEBHOOK_URL: ${{ secrets.FEISHU_WEBHOOK_URL }}
+          FEISHU_SECRET: ${{ secrets.FEISHU_SECRET }}
+          DRY_RUN: "false"
+        run: |
+          python3 - <<'PY'
+          import base64
+          import datetime as dt
+          import hashlib
+          import hmac
+          import json
+          import os
+          import socket
+          import ssl
+          import time
+          import urllib.error
+          import urllib.request
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          NO_REDIRECT_OPENER = urllib.request.build_opener(NoRedirect())
+
+          def check_api(url: str) -> None:
+              req = urllib.request.Request(url, headers={"User-Agent": "CodeSeeking-Monitor/1.0"})
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  if resp.status != 200:
+                      raise RuntimeError(f"HTTP {resp.status}")
+                  payload = json.loads(resp.read().decode("utf-8"))
+                  if payload.get("status") != 200:
+                      raise RuntimeError(f"API status={payload.get('status')} msg={payload.get('msg')}")
+
+          def check_redirect(url: str, expected_prefix: str = "https://www.codeseeking.com/") -> None:
+              req = urllib.request.Request(url, headers={"User-Agent": "CodeSeeking-Monitor/1.0"})
+              try:
+                  with NO_REDIRECT_OPENER.open(req, timeout=15) as resp:
+                      code = resp.status
+                      loc = resp.headers.get("Location", "")
+              except urllib.error.HTTPError as exc:
+                  code = exc.code
+                  loc = exc.headers.get("Location", "")
+              if code != 301 or not loc.startswith(expected_prefix):
+                  raise RuntimeError(f"expected 301->{expected_prefix}, got {code}->{loc!r}")
+
+          def check_cert_days(host: str) -> int:
+              ctx = ssl.create_default_context()
+              with socket.create_connection((host, 443), timeout=10) as sock:
+                  with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                      cert = ssock.getpeercert()
+              not_after = dt.datetime.strptime(cert["notAfter"], "%b %d %H:%M:%S %Y %Z").replace(
+                  tzinfo=dt.timezone.utc
+              )
+              return (not_after - dt.datetime.now(dt.timezone.utc)).days
+
+          def with_retry(fn, *args):
+              last_err = None
+              for attempt in range(2):
+                  try:
+                      return fn(*args)
+                  except Exception as exc:
+                      last_err = exc
+                      if attempt == 0:
+                          time.sleep(5)
+              raise last_err
+
+          def send_feishu_card(title: str, content: str, template: str = "red") -> None:
+              webhook = os.environ.get("FEISHU_WEBHOOK_URL", "").strip()
+              secret = os.environ.get("FEISHU_SECRET", "").strip()
+              if not webhook:
+                  print("FEISHU_WEBHOOK_URL secret not set; skipping alert.")
+                  return
+              ts = str(int(time.time()))
+              body = {
+                  "msg_type": "interactive",
+                  "card": {
+                      "header": {
+                          "title": {"tag": "plain_text", "content": title},
+                          "template": template,
+                      },
+                      "elements": [{"tag": "markdown", "content": content}],
+                  },
+              }
+              if secret:
+                  sign_str = f"{ts}\n{secret}".encode("utf-8")
+                  digest = hmac.new(sign_str, b"", digestmod=hashlib.sha256).digest()
+                  body["timestamp"] = ts
+                  body["sign"] = base64.b64encode(digest).decode("utf-8")
+              req = urllib.request.Request(
+                  webhook,
+                  data=json.dumps(body).encode("utf-8"),
+                  headers={"Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=15) as resp:
+                  res = json.loads(resp.read().decode("utf-8"))
+                  if res.get("code", 0) != 0 and res.get("StatusCode", 0) != 0:
+                      raise RuntimeError(f"Feishu error: {res}")
+
+          failures = []
+          warnings = []
+
+          for api_url in (
+              "https://www.codeseeking.com/api/vip-config",
+              "https://www.codeseeking.com/api/get-problem-list?currentPage=1&limit=1",
+          ):
+              try:
+                  with_retry(check_api, api_url)
+              except Exception as exc:
+                  failures.append(f"- `{api_url}`: {exc}")
+
+          for redir_url in (
+              "https://codeseeking.com/",
+              "https://codeseeking.cn/",
+              "https://www.codeseeking.cn/",
+          ):
+              try:
+                  with_retry(check_redirect, redir_url)
+              except Exception as exc:
+                  failures.append(f"- `{redir_url}`: {exc}")
+
+          for host in ("www.codeseeking.com", "codeseeking.cn"):
+              try:
+                  days = with_retry(check_cert_days, host)
+                  print(f"TLS {host}: {days} days remaining")
+                  if days < 15:
+                      warnings.append(f"- `{host}` SSL 证书仅剩 **{days} 天** 到期")
+              except Exception as exc:
+                  failures.append(f"- `{host}` TLS 探测失败: {exc}")
+
+          if failures or warnings:
+              now_cst = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=8)).strftime("%Y-%m-%d %H:%M:%S CST")
+              parts = [f"**检测时间**：{now_cst}"]
+              if failures:
+                  parts.append("**严重异常（不可用/跳转错误）**：\n" + "\n".join(failures))
+              if warnings:
+                  parts.append("**预警**：\n" + "\n".join(warnings))
+              msg = "\n\n".join(parts)
+              print(msg)
+              if os.environ.get("DRY_RUN", "false").lower() != "true":
+                  title = "🚨 CodeSeeking 外部拨测告警" if failures else "⚠️ CodeSeeking 证书到期预警"
+                  tpl = "red" if failures else "orange"
+                  send_feishu_card(title, msg, template=tpl)
+              if failures:
+                  raise SystemExit(1)
+          else:
+              print("All external probes passed.")
+          PY
